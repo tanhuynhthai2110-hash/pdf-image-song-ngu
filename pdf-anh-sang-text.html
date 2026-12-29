@@ -1,0 +1,145 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PDF ảnh → PDF text</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@pdf-lib/fontkit@1.1.1/dist/fontkit.umd.min.js"></script>
+<style>
+:root{color-scheme:light dark;--bg:#f4f6f8;--card:#fff;--fg:#17212b;--line:#ccd4dc;--ac:#1459c7}
+@media(prefers-color-scheme:dark){:root{--bg:#11161c;--card:#1b222b;--fg:#e8edf2;--line:#38434f;--ac:#4d8df0}}
+body{margin:0;padding:16px;background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif}
+main{max-width:680px;margin:auto;background:var(--card);padding:20px;border-radius:12px;display:grid;gap:14px}
+h1{font-size:22px;margin:0}
+input,select,textarea{font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:8px;box-sizing:border-box;width:100%}
+button,a.btn{font:inherit;background:var(--ac);color:#fff;border:0;border-radius:8px;padding:12px;text-align:center;text-decoration:none;cursor:pointer}
+button:disabled{opacity:.5}
+progress{width:100%}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>PDF ảnh → PDF text</h1>
+<input type="file" id="file" accept="application/pdf">
+<label>Ngôn ngữ
+<select id="lang"><option value="vie+eng">Việt + Anh</option><option value="eng">Chỉ tiếng Anh</option><option value="vie">Chỉ tiếng Việt</option></select></label>
+<label>Kiểu xuất
+<select id="mode"><option value="text">PDF chữ (dựng lại trang, không kèm ảnh)</option><option value="hidden">Giữ nguyên hình + lớp chữ ẩn (search/copy được)</option><option value="bi">Song ngữ Anh – Việt (tài liệu tiếng Anh)</option></select></label>
+<button id="run">Chuyển đổi</button>
+<progress id="bar" value="0" max="1"></progress>
+<div id="status">Chọn file PDF để bắt đầu.</div>
+<a class="btn" id="dl" hidden>Tải PDF</a>
+<textarea id="out" rows="12" placeholder="Text nhận dạng được sẽ hiện ở đây"></textarea>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const FONT='https://cdn.jsdelivr.net/npm/dejavu-fonts-ttf@2.37.3/ttf/DejaVuSans.ttf';
+pdfjsLib.GlobalWorkerOptions.workerSrc='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+let url;
+$('run').onclick=async()=>{
+  const f=$('file').files[0];
+  if(!f){$('status').textContent='Chưa chọn file.';return;}
+  let worker;
+  $('run').disabled=true;$('dl').hidden=true;$('out').value='';$('bar').value=0;
+  try{
+    const bi=$('mode').value==='bi';
+    let tr;
+    if(bi){
+      if(!('Translator' in self))throw new Error('Trình duyệt này không có bộ dịch. Dùng Chrome trên máy tính, bản 138 trở lên.');
+      $('status').textContent='Đang chuẩn bị bộ dịch (lần đầu phải tải về)…';
+      tr=await Translator.create({sourceLanguage:'en',targetLanguage:'vi'});
+    }
+    $('status').textContent='Đang tải bộ OCR và font (lần đầu hơi lâu)…';
+    const res=await fetch(FONT);
+    if(!res.ok)throw new Error('Không tải được font');
+    const fontBytes=await res.arrayBuffer();
+    const src=await pdfjsLib.getDocument({data:await f.arrayBuffer(),isEvalSupported:false}).promise;
+    const doc=await PDFLib.PDFDocument.create();
+    doc.registerFontkit(fontkit);
+    const font=await doc.embedFont(fontBytes);
+    const chars=new Set(font.getCharacterSet());
+    const clean=s=>[...s.replace(/\s+/g,' ').trim()].filter(c=>chars.has(c.codePointAt(0))).join('');
+    worker=await Tesseract.createWorker(bi?'eng':$('lang').value);
+    const hidden=$('mode').value==='hidden';
+    for(let i=1;i<=src.numPages;i++){
+      $('status').textContent=`Đang đọc trang ${i}/${src.numPages}…`;
+      const page=await src.getPage(i);
+      const base=page.getViewport({scale:1});
+      const scale=Math.min(3,3500/Math.max(base.width,base.height));
+      const vp=page.getViewport({scale});
+      const c=document.createElement('canvas');
+      c.width=vp.width;c.height=vp.height;
+      await page.render({canvasContext:c.getContext('2d'),viewport:vp}).promise;
+      const {data}=await worker.recognize(c);
+      if(bi){
+        // Song ngữ: dàn lại theo đoạn, tiếng Anh màu đen, tiếng Việt màu xanh
+        let pg=doc.addPage([595,842]),y=800;
+        const write=(t,color)=>{
+          let row='';
+          const flush=()=>{
+            if(y<40){pg=doc.addPage([595,842]);y=800;}
+            pg.drawText(row,{x:40,y,size:11,font,color});
+            y-=15;
+          };
+          for(const word of t.split(' ')){
+            const next=row?row+' '+word:word;
+            if(row&&font.widthOfTextAtSize(next,11)>515){flush();row=word;}
+            else row=next;
+          }
+          if(row)flush();
+        };
+        write(`Trang gốc ${i}`,PDFLib.rgb(.5,.5,.5));y-=8;
+        for(const para of data.paragraphs){
+          const en=clean(para.text);
+          if(!en)continue;
+          const vi=clean(await tr.translate(en));
+          write(en,PDFLib.rgb(0,0,0));
+          write(vi,PDFLib.rgb(.05,.3,.7));
+          y-=8;
+          $('out').value+=`${en}\n${vi}\n\n`;
+        }
+        $('bar').value=i/src.numPages;
+        continue;
+      }
+      const out=doc.addPage([base.width,base.height]);
+      if(hidden){
+        const img=await doc.embedJpg(c.toDataURL('image/jpeg',0.85));
+        out.drawImage(img,{x:0,y:0,width:base.width,height:base.height});
+      }
+      for(const line of data.lines){
+        // chế độ ẩn đặt từng từ để bôi chọn khớp hơn; chế độ text đặt cả dòng
+        const items=hidden?line.words:[line];
+        const h=(line.bbox.y1-line.bbox.y0)/scale;
+        for(const it of items){
+          const t=clean(it.text);
+          if(!t)continue;
+          const w=(it.bbox.x1-it.bbox.x0)/scale;
+          let size=h*0.8;
+          const tw=font.widthOfTextAtSize(t,size);
+          if(tw>w)size*=w/tw;
+          out.drawText(t,{x:it.bbox.x0/scale,y:base.height-line.bbox.y1/scale+h*0.2,size,font,opacity:hidden?0:1});
+        }
+      }
+      $('out').value+=`--- Trang ${i} ---\n${data.text}\n`;
+      $('bar').value=i/src.numPages;
+    }
+    if(url)URL.revokeObjectURL(url);
+    url=URL.createObjectURL(new Blob([await doc.save()],{type:'application/pdf'}));
+    $('dl').href=url;
+    $('dl').download=f.name.replace(/\.pdf$/i,'')+'_text.pdf';
+    $('dl').hidden=false;
+    $('status').textContent='Xong. Nhớ dò lại số liệu trước khi dùng.';
+  }catch(e){
+    $('status').textContent='Lỗi: '+(e.message||e);
+  }finally{
+    if(worker)await worker.terminate();
+    $('run').disabled=false;
+  }
+};
+</script>
+</body>
+</html>
