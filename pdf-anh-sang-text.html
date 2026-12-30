@@ -28,7 +28,9 @@ progress{width:100%}
 <label>Ngôn ngữ
 <select id="lang"><option value="vie+eng">Việt + Anh</option><option value="eng">Chỉ tiếng Anh</option><option value="vie">Chỉ tiếng Việt</option></select></label>
 <label>Kiểu xuất
-<select id="mode"><option value="text">PDF chữ (dựng lại trang, không kèm ảnh)</option><option value="hidden">Giữ nguyên hình + lớp chữ ẩn (search/copy được)</option><option value="bi">Song ngữ Anh – Việt (tài liệu tiếng Anh)</option></select></label>
+<select id="mode"><option value="text">PDF chữ (dựng lại trang, không kèm ảnh)</option><option value="hidden">Giữ nguyên hình + lớp chữ ẩn (search/copy được)</option><option value="side">Song ngữ giữ bố cục (gốc trái, Việt phải)</option><option value="bi">Song ngữ Anh – Việt (tài liệu tiếng Anh)</option></select></label>
+<label>Từ trang<input type="number" id="from" min="1" value="1"></label>
+<label>Đến trang<input type="number" id="to" min="1" value="10"></label>
 <button id="run">Chuyển đổi</button>
 <progress id="bar" value="0" max="1"></progress>
 <div id="status">Chọn file PDF để bắt đầu.</div>
@@ -48,11 +50,17 @@ $('run').onclick=async()=>{
   $('run').disabled=true;$('dl').hidden=true;$('share').hidden=true;$('out').value='';$('bar').value=0;
   try{
     const bi=$('mode').value==='bi';
+    const side=$('mode').value==='side';
     let tr;
-    if(bi){
-      if(!('Translator' in self))throw new Error('Trình duyệt này không có bộ dịch. Dùng Chrome trên máy tính, bản 138 trở lên.');
-      $('status').textContent='Đang chuẩn bị bộ dịch (lần đầu phải tải về)…';
-      tr=await Translator.create({sourceLanguage:'en',targetLanguage:'vi'});
+    if(bi||side){
+      if('Translator' in self){
+        $('status').textContent='Đang chuẩn bị bộ dịch…';
+        tr=await Translator.create({sourceLanguage:'en',targetLanguage:'vi'});
+      }else tr={translate:async t=>{
+        const r=await fetch('https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=vi&dt=t&q='+encodeURIComponent(t));
+        if(!r.ok)throw new Error('Google đang chặn dịch, đợi một lúc rồi chạy ít trang hơn.');
+        return (await r.json())[0].map(x=>x[0]).join('');
+      }};
     }
     $('status').textContent='Đang tải bộ OCR và font (lần đầu hơi lâu)…';
     const res=await fetch(FONT);
@@ -64,9 +72,11 @@ $('run').onclick=async()=>{
     const font=await doc.embedFont(fontBytes);
     const chars=new Set(font.getCharacterSet());
     const clean=s=>[...s.replace(/\s+/g,' ').trim()].filter(c=>chars.has(c.codePointAt(0))).join('');
-    worker=await Tesseract.createWorker(bi?'eng':$('lang').value);
+    worker=await Tesseract.createWorker(bi||side?'eng':$('lang').value);
     const hidden=$('mode').value==='hidden';
-    for(let i=1;i<=src.numPages;i++){
+    const first=Math.max(1,+$('from').value||1),last=Math.min(src.numPages,+$('to').value||src.numPages);
+    if(first>last)throw new Error('Khoảng trang không hợp lệ.');
+    for(let i=first;i<=last;i++){
       $('status').textContent=`Đang đọc trang ${i}/${src.numPages}…`;
       const page=await src.getPage(i);
       const base=page.getViewport({scale:1});
@@ -103,7 +113,37 @@ $('run').onclick=async()=>{
           y-=8;
           $('out').value+=`${en}\n${vi}\n\n`;
         }
-        $('bar').value=i/src.numPages;
+        $('bar').value=(i-first+1)/(last-first+1);
+        continue;
+      }
+      if(side){
+        const W=base.width,H=base.height,pg=doc.addPage([W*2,H]);
+        const img=await doc.embedJpg(c.toDataURL('image/jpeg',0.8));
+        pg.drawImage(img,{x:0,y:0,width:W,height:H});
+        pg.drawImage(img,{x:W,y:0,width:W,height:H});
+        for(const para of data.paragraphs){
+          const en=clean(para.text);
+          // bỏ qua vùng đọc không chắc (hình, hoa văn)
+          if(para.confidence<50||!/[A-Za-z]{2}/.test(en))continue;
+          const vi=clean(await tr.translate(en));
+          const b=para.bbox,x=W+b.x0/scale,w=(b.x1-b.x0)/scale,h=(b.y1-b.y0)/scale,top=H-b.y0/scale;
+          // thu nhỏ cỡ chữ đến khi vừa khung đoạn gốc
+          let size=Math.min(20,h),rows;
+          for(;;size-=0.5){
+            rows=[];let row='';
+            for(const word of vi.split(' ')){
+              const next=row?row+' '+word:word;
+              if(row&&font.widthOfTextAtSize(next,size)>w){rows.push(row);row=word;}
+              else row=next;
+            }
+            rows.push(row);
+            if(size<=4||(rows.length*size*1.2<=h&&rows.every(r=>font.widthOfTextAtSize(r,size)<=w)))break;
+          }
+          pg.drawRectangle({x:x-1,y:top-h-1,width:w+2,height:h+2,color:PDFLib.rgb(1,1,1)});
+          rows.forEach((r,n)=>pg.drawText(r,{x,y:top-size-n*size*1.2,size,font}));
+          $('out').value+=`${en}\n${vi}\n\n`;
+        }
+        $('bar').value=(i-first+1)/(last-first+1);
         continue;
       }
       const out=doc.addPage([base.width,base.height]);
@@ -126,7 +166,7 @@ $('run').onclick=async()=>{
         }
       }
       $('out').value+=`--- Trang ${i} ---\n${data.text}\n`;
-      $('bar').value=i/src.numPages;
+      $('bar').value=(i-first+1)/(last-first+1);
     }
     if(url)URL.revokeObjectURL(url);
     url=URL.createObjectURL(new Blob([await doc.save()],{type:'application/pdf'}));
