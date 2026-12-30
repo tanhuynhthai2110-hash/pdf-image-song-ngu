@@ -33,6 +33,7 @@ progress{width:100%}
 <progress id="bar" value="0" max="1"></progress>
 <div id="status">Chọn file PDF để bắt đầu.</div>
 <a class="btn" id="dl" hidden>Tải PDF</a>
+<button id="share" hidden>Lưu / Chia sẻ PDF</button>
 <textarea id="out" rows="12" placeholder="Text nhận dạng được sẽ hiện ở đây"></textarea>
 </main>
 <script>
@@ -44,7 +45,7 @@ $('run').onclick=async()=>{
   const f=$('file').files[0];
   if(!f){$('status').textContent='Chưa chọn file.';return;}
   let worker;
-  $('run').disabled=true;$('dl').hidden=true;$('out').value='';$('bar').value=0;
+  $('run').disabled=true;$('dl').hidden=true;$('share').hidden=true;$('out').value='';$('bar').value=0;
   try{
     const bi=$('mode').value==='bi';
     let tr;
@@ -131,7 +132,12 @@ $('run').onclick=async()=>{
     url=URL.createObjectURL(new Blob([await doc.save()],{type:'application/pdf'}));
     $('dl').href=url;
     $('dl').download=f.name.replace(/\.pdf$/i,'')+'_text.pdf';
-    $('dl').hidden=false;
+    const out=new File([await (await fetch(url)).blob()],$('dl').download,{type:'application/pdf'});
+    // iPhone: dùng bảng chia sẻ để lưu vào Tệp; máy không hỗ trợ thì dùng link tải
+    if(navigator.canShare&&navigator.canShare({files:[out]})){
+      $('share').hidden=false;
+      $('share').onclick=()=>navigator.share({files:[out]}).catch(()=>{});
+    }else $('dl').hidden=false;
     $('status').textContent='Xong. Nhớ dò lại số liệu trước khi dùng.';
   }catch(e){
     $('status').textContent='Lỗi: '+(e.message||e);
